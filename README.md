@@ -28,12 +28,12 @@ Plain Java (Java 11+):
 <dependency>
   <groupId>com.bloomscorp</groupId>
   <artifactId>bloomsight-java</artifactId>
-  <version>0.2.0</version>
+  <version>0.3.0</version>
 </dependency>
 ```
 
 ```kotlin
-implementation("com.bloomscorp:bloomsight-java:0.2.0")
+implementation("com.bloomscorp:bloomsight-java:0.3.0")
 ```
 
 Spring Boot 3 or 4 (Java 17+): use the starter instead; it includes the client.
@@ -42,12 +42,12 @@ Spring Boot 3 or 4 (Java 17+): use the starter instead; it includes the client.
 <dependency>
   <groupId>com.bloomscorp</groupId>
   <artifactId>bloomsight-spring-boot-starter</artifactId>
-  <version>0.2.0</version>
+  <version>0.3.0</version>
 </dependency>
 ```
 
 ```kotlin
-implementation("com.bloomscorp:bloomsight-spring-boot-starter:0.2.0")
+implementation("com.bloomscorp:bloomsight-spring-boot-starter:0.3.0")
 ```
 
 ## Set up
@@ -233,6 +233,49 @@ bloomsight.removeUnsubscribe("someone@example.com");     // only when they opt b
 
 bloomsight.getLimits();   // each mailbox: limits, used today, paused by its provider?
 ```
+
+## Forwarded submissions and sync
+
+When forwarding is switched on in blooms.ai (Bloomsight → Email → 🔌 Forwarding), every form
+submission of the templates you pick is also sent to your server, one request every 30 seconds
+at most, signed with your forwarding secret. Bloomscorp approves the address first.
+
+### Check what arrives
+
+```java
+@PostMapping(value = "/bloomsight", consumes = "application/json")
+ResponseEntity<Void> forwarded(@RequestBody byte[] body, @RequestHeader("Blooms-Signature") String signature) {
+    Submission s = BloomsightForwarding.verify(forwardSecret, body, signature);
+    store.saveOnce(s.getId(), s);            // the same id can arrive twice
+    return ResponseEntity.noContent().build(); // any 2xx counts as delivered
+}
+```
+
+Take the body as **raw bytes**: re-serialised JSON no longer matches the signature.
+`verify` throws `BloomsightException` with `INVALID_SIGNATURE`, `STALE_SIGNATURE` (more than
+5 minutes from your clock) or `BAD_BODY`.
+
+### Catch up after your server was down
+
+These need a key with the **`bloomsight-email-sync`** scope. Only forwarded templates are included.
+
+```java
+// What could not be forwarded: once every 5 minutes, 100 at a time, oldest first.
+SyncPage missed = bloomsight.getUnsynced();
+for (Submission s : missed.getItems()) store.saveOnce(s.getId(), s);
+if (!missed.getItems().isEmpty()) {
+    bloomsight.confirmSynced(missed.getItems().stream().map(Submission::getId).toList()); // they stop coming back
+}
+
+// Everything, 1,000 at a time, newest first: one call every 12 hours, next pages included.
+SyncPage page = bloomsight.syncAll(null, cursorStore.load());   // null the first time
+for (Submission s : page.getItems()) store.saveOnce(s.getId(), s);
+cursorStore.save(page.getNext());                               // null when there is nothing older
+```
+
+Neither call waits out its limit: a call that comes too soon throws `SYNC_TOO_SOON` with
+`getRetryAfter()` (seconds) and `getDetails().get("nextAllowedAt")`, so run them from a
+scheduled job.
 
 ## Errors
 

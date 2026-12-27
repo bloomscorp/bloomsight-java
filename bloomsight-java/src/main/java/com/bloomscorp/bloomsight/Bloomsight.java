@@ -220,6 +220,55 @@ public final class Bloomsight {
 		}
 	}
 
+	// ── Sync (forwarding.md §5): needs a key with the bloomsight-email-sync scope ──
+	// These never wait out the 5-minute or 12-hour gate: a call that comes too soon throws
+	// BloomsightException SYNC_TOO_SOON with getRetryAfter() (seconds) and
+	// getDetails().get("nextAllowedAt"), so the caller schedules the next one.
+
+	/** Submissions that could not be forwarded and are not confirmed. Oldest first, up to 100; once every 5 minutes. */
+	public SyncPage getUnsynced() {
+		return getUnsynced(null);
+	}
+
+	/** As {@link #getUnsynced()}, for one forwarded template. */
+	public SyncPage getUnsynced(String templateId) {
+		Map<String, String> query = new LinkedHashMap<>();
+		if (templateId != null) query.put("templateId", templateId);
+		return new SyncPage(Fields.map(exchangeJson("GET", "/sync/pending", null, query, true).data));
+	}
+
+	/** You saved these: {@code getUnsynced} stops returning them. 1 to 100 ids. Returns how many were confirmed. */
+	public int confirmSynced(List<String> ids) {
+		if (ids == null || ids.isEmpty() || ids.size() > 100) {
+			throw new BloomsightException("INVALID_IDS", "confirmSynced takes 1 to 100 submission ids");
+		}
+		Map<String, Object> body = new LinkedHashMap<>();
+		body.put("ids", new ArrayList<>(ids));
+		Integer n = Fields.integer(Fields.map(exchangeJson("POST", "/sync/confirm", body, null, false).data), "confirmed");
+		return n == null ? 0 : n;
+	}
+
+	/**
+	 * Every submission of the forwarded templates, newest first, 1,000 a call; one call every
+	 * 12 hours. Keep {@link SyncPage#getNext()} and pass it as {@code before} next time.
+	 *
+	 * @param templateId one forwarded template, or {@code null} for all of them
+	 * @param before     the previous page's {@code next}, or {@code null} to start from the newest
+	 */
+	public SyncPage syncAll(String templateId, String before) {
+		Map<String, String> query = new LinkedHashMap<>();
+		if (templateId != null) query.put("templateId", templateId);
+		if (before != null) query.put("before", before);
+		return new SyncPage(Fields.map(exchangeJson("GET", "/sync/all", null, query, true).data));
+	}
+
+	private Result exchangeJson(String method, String path, Map<String, Object> body, Map<String, String> query, boolean noWait) {
+		String json = body == null ? null : Json.write(body);
+		return exchange(method, path, query, json == null ? null : "application/json", json == null
+			? HttpRequest.BodyPublishers.noBody()
+			: HttpRequest.BodyPublishers.ofString(json, StandardCharsets.UTF_8), null, timeout, noWait);
+	}
+
 	// ── Transport ────────────────────────────────────────────────────────────
 
 	/** Test seam. */
@@ -252,6 +301,13 @@ public final class Bloomsight {
 	 */
 	private Result exchange(String method, String path, Map<String, String> query, String contentType,
 	                        HttpRequest.BodyPublisher bodyPublisher, String idempotencyKey, Duration attemptTimeout) {
+		return exchange(method, path, query, contentType, bodyPublisher, idempotencyKey, attemptTimeout, false);
+	}
+
+	/** {@code noWait}: a 429 is thrown at once with its Retry-After, never waited out (the sync gates). */
+	private Result exchange(String method, String path, Map<String, String> query, String contentType,
+	                        HttpRequest.BodyPublisher bodyPublisher, String idempotencyKey, Duration attemptTimeout,
+	                        boolean noWait) {
 		URI uri = URI.create(base + "/api/v1/bloomsight/email" + path + queryString(query));
 
 		HttpRequest.Builder rb = HttpRequest.newBuilder(uri)
@@ -303,7 +359,7 @@ public final class Bloomsight {
 
 			Long retryAfter = retryAfterSeconds(response.headers());
 			Long waitMs = retryAfter == null ? null : retryAfter * 1000;
-			if (isRetryStatus(status) && attempt < maxRetries
+			if (isRetryStatus(status) && attempt < maxRetries && !(noWait && status == 429)
 				&& (waitMs == null || waitMs <= maxRetryWait.toMillis())) {
 				pause(waitMs != null ? waitMs : backoff(attempt), idempotencyKey);
 				attempt++;
